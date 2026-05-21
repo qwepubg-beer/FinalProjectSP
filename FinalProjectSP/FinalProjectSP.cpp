@@ -1,487 +1,470 @@
-﻿/*
- * P2P Chat & File Transfer (Windows)
- * Компиляция (MinGW): gcc -o p2p.exe p2p.c -lws2_32
- * Запуск: p2p.exe
- */
-
-#define _WIN32_WINNT 0x0600
+﻿#define _CRT_SECURE_NO_WARNINGS
+#define _WINSOCK_DEPRECATED_NO_WARNINGS
+#define _CRT_NON_CONFORMING_WCSTOK
 #include <windows.h>
+#include <wchar.h>
+#include <fcntl.h>
+#include <io.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <process.h>
-#include <locale.h>
-#include <sddl.h>
+#include <malloc.h>
+#include <string>
+#include <vector>
+#include <algorithm>
 
-SECURITY_ATTRIBUTES* GetAllowAllSecurityAttributes() {
-    static SECURITY_ATTRIBUTES sa;
-    static BOOL initialized = FALSE;
-    if (!initialized) {
-        // NULL DACL — доступ разрешён всем
-        PSECURITY_DESCRIPTOR pSD = NULL;
-        if (ConvertStringSecurityDescriptorToSecurityDescriptor(
-            "D:(A;;GA;;;WD)",  // Allow Generic All to Everyone (WD)
-            SDDL_REVISION_1,
-            &pSD,
-            NULL)) {
-            sa.nLength = sizeof(SECURITY_ATTRIBUTES);
-            sa.lpSecurityDescriptor = pSD;
-            sa.bInheritHandle = FALSE;
-        }
-        initialized = TRUE;
-    }
-    return &sa;
-}
-#pragma comment(lib, "ws2_32.lib")
+using namespace std;
 
- // ======================== Настройки ========================
-#define PIPE_NAME           "\\\\.\\pipe\\MyP2PChat"
-#define MAILSLOT_NAME       "\\\\.\\mailslot\\MyP2PBroadcast"
-#define BROADCAST_ADDR      "\\\\*\\mailslot\\MyP2PBroadcast"
-#define BUFFER_SIZE         4096
-#define LOG_FILE            "chat_log.txt"
-
-// ======================== Глобальные переменные ========================
-CRITICAL_SECTION logLock;         // Синхронизация записи в лог
-HANDLE hServerThread = NULL;      // Поток сервера каналов
-HANDLE hMailslotThread = NULL;    // Поток приёма широковещательных сообщений
-HANDLE hCurrentPipe = INVALID_HANDLE_VALUE; // Текущее клиентское соединение
-BOOL g_running = TRUE;            // Флаг работы программы
-
-// ======================== Прототипы функций ========================
-void WriteLog(const char* message);
-void HandleCommand(char* cmdLine);
-DWORD WINAPI ServerThread(LPVOID lpParam);
-DWORD WINAPI ClientHandlerThread(LPVOID lpParam);
-DWORD WINAPI MailslotReaderThread(LPVOID lpParam);
-
-BOOL SendMessagePipe(HANDLE hPipe, const char* message);
-BOOL ReceiveMessagePipe(HANDLE hPipe, char* buffer, DWORD bufferSize);
-BOOL SendFileOverPipe(HANDLE hPipe, const char* filePath);
-BOOL ReceiveFileOverPipe(HANDLE hPipe, const char* saveDir);
-BOOL SendFileRequest(HANDLE hPipe, const char* remotePath);
-BOOL ProcessRemoteCommand(HANDLE hPipe, const char* command);
-
-// ======================== Точка входа ========================
-int main() {
-    InitializeCriticalSection(&logLock);
-
-    setlocale(LC_ALL, "Russian");
-    // Запуск серверной части (именованный канал)
-    hServerThread = CreateThread(NULL, 0, ServerThread, NULL, 0, NULL);
-    if (hServerThread == NULL) {
-        printf("Не удалось запустить сервер каналов.\n");
-        return 1;
-    }
-
-    // Запуск слушателя широковещательных сообщений
-    hMailslotThread = CreateThread(NULL, 0, MailslotReaderThread, NULL, 0, NULL);
-    if (hMailslotThread == NULL) {
-        printf("Не удалось запустить слушатель почтового ящика.\n");
-        return 1;
-    }
-
-    printf("P2P узел запущен. Введите команду (/help для справки)\n");
-
-    // Основной цикл обработки команд
-    char cmdLine[512];
-    while (g_running) {
-        printf("> ");
-        if (fgets(cmdLine, sizeof(cmdLine), stdin) == NULL) break;
-        cmdLine[strcspn(cmdLine, "\n")] = 0; // Удаление \n
-        if (strlen(cmdLine) > 0) {
-            HandleCommand(cmdLine);
-        }
-    }
-
-    // Корректное завершение
-    g_running = FALSE;
-    if (hCurrentPipe != INVALID_HANDLE_VALUE) CloseHandle(hCurrentPipe);
-    WaitForSingleObject(hServerThread, 3000);
-    WaitForSingleObject(hMailslotThread, 3000);
-    DeleteCriticalSection(&logLock);
-    return 0;
-}
-
-// ======================== Запись в лог ========================
-void WriteLog(const char* message) {
-    EnterCriticalSection(&logLock);
-    FILE* f = fopen(LOG_FILE, "a");
-    if (f) {
-        fprintf(f, "%s\n", message);
-        fclose(f);
-    }
-    LeaveCriticalSection(&logLock);
-}
-
-// ======================== Обработка команд ========================
-void HandleCommand(char* cmdLine) {
-    char cmd[64] = { 0 }, arg1[256] = { 0 }, arg2[256] = { 0 };
-    sscanf(cmdLine, "%63s %255s %255[^\n]", cmd, arg1, arg2);
-
-    if (_stricmp(cmd, "/help") == 0) {
-        printf("Команды:\n"
-            "/connect <компьютер>     - Подключиться к удалённому узлу\n"
-            "/msg <текст>             - Отправить сообщение в чате\n"
-            "/sendfile <путь>         - Отправить файл собеседнику\n"
-            "/getfile <комп> <файл> [сохр] - Получить файл с удалённого узла\n"
-            "/broadcast <текст>       - Широковещательное сообщение\n"
-            "/history                 - Просмотр истории\n"
-            "/savehistory <файл>      - Сохранить историю\n"
-            "/exit                    - Завершить текущий сеанс\n"
-            "/quit                    - Выйти из программы\n");
-    }
-    else if (_stricmp(cmd, "/connect") == 0) {
-        if (strlen(arg1) == 0) {
-            printf("Укажите имя компьютера.\n");
-            return;
-        }
-        // Закрываем предыдущее соединение, если есть
-        if (hCurrentPipe != INVALID_HANDLE_VALUE) {
-            CloseHandle(hCurrentPipe);
-            hCurrentPipe = INVALID_HANDLE_VALUE;
-        }
-        char pipeName[512];
-        sprintf(pipeName, "\\\\%s\\pipe\\MyP2PChat", arg1);
-        hCurrentPipe = CreateFile(pipeName, GENERIC_READ | GENERIC_WRITE, 0,NULL, OPEN_EXISTING, 0, NULL);
-        if (hCurrentPipe == INVALID_HANDLE_VALUE) {
-            printf("Не удалось подключиться к '%s'. Ошибка %d\n", arg1, GetLastError());
-            return;
-        }
-        printf("Подключено к %s. Можете общаться (/msg, /sendfile, /exit)\n", arg1);
-
-        // Поток для приёма сообщений от удалённой стороны
-        HANDLE hRecvThread = (HANDLE)_beginthreadex(NULL, 0,
-            [](void* param) -> unsigned {
-                HANDLE hPipe = (HANDLE)param;
-                char buffer[BUFFER_SIZE];
-                while (g_running && hPipe != INVALID_HANDLE_VALUE) {
-                    if (ReceiveMessagePipe(hPipe, buffer, BUFFER_SIZE)) {
-                        printf("\r<< %s\n> ", buffer);
-                        WriteLog(buffer);
-                    }
-                    else {
-                        printf("\r[Соединение разорвано]\n> ");
-                        break;
-                    }
-                }
-                return 0;
-            }, hCurrentPipe, 0, NULL);
-        CloseHandle(hRecvThread); // Поток будет работать, пока жив канал
-    }
-    else if (_stricmp(cmd, "/msg") == 0) {
-        if (hCurrentPipe == INVALID_HANDLE_VALUE) {
-            printf("Сначала подключитесь к узлу (/connect).\n");
-            return;
-        }
-        char message[BUFFER_SIZE];
-        sprintf(message, "MSG:%s", arg1);
-        if (SendMessagePipe(hCurrentPipe, message)) {
-            printf(">> %s\n", arg1);
-            WriteLog(message);
-        }
-        else {
-            printf("Ошибка отправки.\n");
-        }
-    }
-    else if (_stricmp(cmd, "/sendfile") == 0) {
-        if (hCurrentPipe == INVALID_HANDLE_VALUE) {
-            printf("Сначала подключитесь к узлу.\n");
-            return;
-        }
-        if (strlen(arg1) == 0) {
-            printf("Укажите путь к файлу.\n");
-            return;
-        }
-        // Отправляем команду FILE, затем данные
-        char header[512];
-        char fileName[_MAX_FNAME];
-        char ext[_MAX_EXT];
-        _splitpath(arg1, NULL, NULL, fileName, ext);
-        sprintf(header, "FILE:%s%s", fileName, ext);
-        if (!SendMessagePipe(hCurrentPipe, header)) {
-            printf("Ошибка отправки заголовка.\n");
-            return;
-        }
-        if (!SendFileOverPipe(hCurrentPipe, arg1)) {
-            printf("Ошибка отправки файла.\n");
-        }
-        else {
-            printf("Файл отправлен.\n");
-            WriteLog(header);
-        }
-    }
-    else if (_stricmp(cmd, "/getfile") == 0) {
-        if (strlen(arg1) == 0 || strlen(arg2) == 0) {
-            printf("Использование: /getfile <компьютер> <удалённый_файл> [локальный_путь]\n");
-            return;
-        }
-        // Подключаемся к удалённому узлу специально для запроса
-        char pipeName[512];
-        sprintf(pipeName, "\\\\%s\\pipe\\MyP2PChat", arg1);
-        HANDLE hGetPipe = CreateFile(pipeName, GENERIC_READ | GENERIC_WRITE, 0,
-            NULL, OPEN_EXISTING, 0, NULL);
-        if (hGetPipe == INVALID_HANDLE_VALUE) {
-            printf("Не удалось подключиться к '%s'.\n", arg1);
-            return;
-        }
-        // Отправляем запрос GETFILE
-        char request[512];
-        sprintf(request, "GETFILE:%s", arg2);
-        if (!SendMessagePipe(hGetPipe, request)) {
-            printf("Ошибка запроса.\n");
-            CloseHandle(hGetPipe);
-            return;
-        }
-        // Принимаем файл
-        char savePath[MAX_PATH];
-        if (strlen(arg2) > 0) {
-            strcpy(savePath, arg2);
-        }
-        else {
-            char fname[_MAX_FNAME], ext[_MAX_EXT];
-            _splitpath(arg2, NULL, NULL, fname, ext);
-            sprintf(savePath, "%s%s", fname, ext);
-        }
-        if (ReceiveFileOverPipe(hGetPipe, savePath)) {
-            printf("Файл сохранён как '%s'.\n", savePath);
-            WriteLog("GETFILE success");
-        }
-        else {
-            printf("Ошибка приёма файла.\n");
-        }
-        CloseHandle(hGetPipe);
-    }
-    else if (_stricmp(cmd, "/broadcast") == 0) {
-        if (strlen(arg1) == 0) {
-            printf("Введите сообщение для рассылки.\n");
-            return;
-        }
-        HANDLE hMailslot = CreateFile(BROADCAST_ADDR, GENERIC_WRITE,
-            FILE_SHARE_READ, NULL, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hMailslot == INVALID_HANDLE_VALUE) {
-            printf("Не удалось открыть почтовый ящик для рассылки. Ошибка %d\n", GetLastError());
-            return;
-        }
-        char message[BUFFER_SIZE];
-        sprintf(message, "BCAST:%s", arg1);
-        DWORD written;
-        if (WriteFile(hMailslot, message, strlen(message) + 1, &written, NULL)) {
-            printf("Широковещательное сообщение отправлено.\n");
-            WriteLog(message);
-        }
-        else {
-            printf("Ошибка отправки.\n");
-        }
-        CloseHandle(hMailslot);
-    }
-    else if (_stricmp(cmd, "/history") == 0) {
-        FILE* f = fopen(LOG_FILE, "r");
-        if (!f) {
-            printf("История пуста или файл не найден.\n");
-            return;
-        }
-        char line[1024];
-        while (fgets(line, sizeof(line), f)) {
-            printf("%s", line);
-        }
-        fclose(f);
-    }
-    else if (_stricmp(cmd, "/savehistory") == 0) {
-        if (strlen(arg1) == 0) {
-            printf("Укажите имя файла.\n");
-            return;
-        }
-        if (CopyFile(LOG_FILE, arg1, FALSE)) {
-            printf("История сохранена в '%s'.\n", arg1);
-        }
-        else {
-            printf("Ошибка копирования.\n");
-        }
-    }
-    else if (_stricmp(cmd, "/exit") == 0) {
-        if (hCurrentPipe != INVALID_HANDLE_VALUE) {
-            SendMessagePipe(hCurrentPipe, "EXIT");
-            CloseHandle(hCurrentPipe);
-            hCurrentPipe = INVALID_HANDLE_VALUE;
-            printf("Сеанс завершён.\n");
-        }
-        else {
-            g_running = FALSE; // Выход из программы, если нет активного сеанса
-        }
-    }
-    else if (_stricmp(cmd, "/quit") == 0) {
-        g_running = FALSE;
-    }
-    else {
-        printf("Неизвестная команда. Введите /help.\n");
-    }
-}
-
-// ======================== Сервер именованных каналов ========================
-DWORD WINAPI ServerThread(LPVOID lpParam) {
-    while (g_running) {
-        HANDLE hPipe = CreateNamedPipe(
-            PIPE_NAME,
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            BUFFER_SIZE, BUFFER_SIZE, 0,
-            GetAllowAllSecurityAttributes());
-
-        if (hPipe == INVALID_HANDLE_VALUE) {
-            printf("Ошибка создания канала: %d\n", GetLastError());
-            break;
-        }
-
-        BOOL connected = ConnectNamedPipe(hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-        if (connected) {
-            printf("\r[Входящее подключение]\n> ");
-            HANDLE hClientThread = CreateThread(NULL, 0, ClientHandlerThread, (LPVOID)hPipe, 0, NULL);
-            if (hClientThread == NULL) {
-                CloseHandle(hPipe);
-            }
-            else {
-                CloseHandle(hClientThread);
-            }
-        }
-        else {
-            CloseHandle(hPipe);
-        }
-    }
-    return 0;
-}
-
-// ======================== Обработчик клиента на сервере ========================
-DWORD WINAPI ClientHandlerThread(LPVOID lpParam) {
-    HANDLE hPipe = (HANDLE)lpParam;
-    char buffer[BUFFER_SIZE];
-    while (g_running) {
-        if (!ReceiveMessagePipe(hPipe, buffer, BUFFER_SIZE)) {
-            break;
-        }
-        printf("\r<< %s\n> ", buffer);
-        WriteLog(buffer);
-
-        // Анализируем команду
-        if (strncmp(buffer, "MSG:", 4) == 0) {
-            // Просто сообщение, уже выведено
-        }
-        else if (strncmp(buffer, "FILE:", 5) == 0) {
-            // Принимаем файл
-            char fileName[MAX_PATH];
-            sscanf(buffer + 5, "%s", fileName);
-            if (ReceiveFileOverPipe(hPipe, fileName)) {
-                printf("\rФайл '%s' получен.\n> ", fileName);
-            }
-        }
-        else if (strncmp(buffer, "GETFILE:", 8) == 0) {
-            // Запрос файла от клиента – отправляем
-            char remotePath[MAX_PATH];
-            strcpy(remotePath, buffer + 8);
-            // Отправляем заголовок FILE и файл
-            char fileName[_MAX_FNAME], ext[_MAX_EXT];
-            _splitpath(remotePath, NULL, NULL, fileName, ext);
-            sprintf(buffer, "FILE:%s%s", fileName, ext);
-            SendMessagePipe(hPipe, buffer);
-            SendFileOverPipe(hPipe, remotePath);
-        }
-        else if (strcmp(buffer, "EXIT") == 0) {
-            break;
-        }
-    }
-    DisconnectNamedPipe(hPipe);
-    CloseHandle(hPipe);
-    printf("\r[Клиент отключился]\n> ");
-    return 0;
-}
-
-// ======================== Широковещательный приёмник ========================
-DWORD WINAPI MailslotReaderThread(LPVOID lpParam) {
-    HANDLE hMailslot = CreateMailslot(MAILSLOT_NAME, 0, MAILSLOT_WAIT_FOREVER, NULL);
-    if (hMailslot == INVALID_HANDLE_VALUE) {
-        printf("Ошибка создания почтового ящика: %d\n", GetLastError());
-        return 1;
-    }
-    char buffer[BUFFER_SIZE];
-    DWORD bytesRead;
-    while (g_running) {
-        if (ReadFile(hMailslot, buffer, BUFFER_SIZE, &bytesRead, NULL)) {
-            if (bytesRead > 0) {
-                printf("\r[Broadcast] %s\n> ", buffer + 6); // убираем "BCAST:"
-                WriteLog(buffer);
-            }
-        }
-        else {
-            // Ошибка чтения или ящик закрыт
-        }
-    }
-    CloseHandle(hMailslot);
-    return 0;
-}
+// ======================== Глобальные константы ========================
+constexpr auto MAX_CLIENTS = 1337;
+constexpr auto BUF_SIZE = 1337;          // размер буфера в wchar_t
+constexpr auto PIPE_NAME = L"\\\\.\\pipe\\Мессенджер_Борис";
+constexpr auto LOG_FILE = L"history.log";
+constexpr auto SERVER_FILES_DIR = L".\\"; // каталог для файлов сервера
 
 // ======================== Вспомогательные функции ========================
-BOOL SendMessagePipe(HANDLE hPipe, const char* message) {
-    DWORD written;
-    BOOL res = WriteFile(hPipe, message, (DWORD)strlen(message) + 1, &written, NULL);
-    return res;
+// Удаляет символы перевода строки (\r, \n) в конце строки
+void trim_newline(wchar_t* str) {
+    size_t len = wcslen(str);
+    while (len > 0 && (str[len - 1] == L'\n' || str[len - 1] == L'\r'))
+        str[--len] = L'\0';
 }
 
-BOOL ReceiveMessagePipe(HANDLE hPipe, char* buffer, DWORD bufferSize) {
-    DWORD bytesRead;
-    BOOL res = ReadFile(hPipe, buffer, bufferSize, &bytesRead, NULL);
-    return res && bytesRead > 0;
+// Безопасное форматирование строки в буфер
+void format_msg(wchar_t* buf, size_t size, const wchar_t* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    _vsnwprintf(buf, size, fmt, args);
+    va_end(args);
+    buf[size - 1] = L'\0';
 }
 
-BOOL SendFileOverPipe(HANDLE hPipe, const char* filePath) {
-    HANDLE hFile = CreateFile(filePath, GENERIC_READ, FILE_SHARE_READ, NULL,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        // Отправим размер 0 как ошибку
-        DWORD size = 0;
-        WriteFile(hPipe, &size, sizeof(DWORD), NULL, NULL);
-        return FALSE;
+// ======================== Класс для потокобезопасного списка клиентов ========================
+class ClientList {
+    HANDLE handles[MAX_CLIENTS];
+    CRITICAL_SECTION cs;
+public:
+    ClientList() {
+        memset(handles, 0, sizeof(handles));
+        InitializeCriticalSection(&cs);
     }
-    DWORD fileSize = GetFileSize(hFile, NULL);
-    // Сначала отправляем размер файла
-    WriteFile(hPipe, &fileSize, sizeof(DWORD), NULL, NULL);
-    if (fileSize == 0) {
-        CloseHandle(hFile);
-        return TRUE;
-    }
-    // Отправляем содержимое порциями
-    char buffer[BUFFER_SIZE];
-    DWORD bytesRead, totalSent = 0;
-    while (totalSent < fileSize) {
-        if (!ReadFile(hFile, buffer, BUFFER_SIZE, &bytesRead, NULL) || bytesRead == 0) break;
-        DWORD written;
-        if (!WriteFile(hPipe, buffer, bytesRead, &written, NULL)) break;
-        totalSent += written;
-    }
-    CloseHandle(hFile);
-    return totalSent == fileSize;
-}
-
-BOOL ReceiveFileOverPipe(HANDLE hPipe, const char* savePath) {
-    DWORD fileSize;
-    if (!ReadFile(hPipe, &fileSize, sizeof(DWORD), NULL, NULL)) return FALSE;
-    if (fileSize == 0) return FALSE; // Ошибка на удалённой стороне
-    HANDLE hFile = CreateFile(savePath, GENERIC_WRITE, 0, NULL,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return FALSE;
-    char buffer[BUFFER_SIZE];
-    DWORD totalRead = 0, bytesRead;
-    while (totalRead < fileSize) {
-        DWORD toRead = min(BUFFER_SIZE, fileSize - totalRead);
-        if (!ReadFile(hPipe, buffer, toRead, &bytesRead, NULL) || bytesRead == 0) {
-            CloseHandle(hFile);
-            return FALSE;
+    ~ClientList() { DeleteCriticalSection(&cs); }
+    void Add(HANDLE h) {
+        EnterCriticalSection(&cs);
+        for (auto& handle : handles) {
+            if (handle == NULL) {
+                handle = h;
+                break;
+            }
         }
-        DWORD written;
-        WriteFile(hFile, buffer, bytesRead, &written, NULL);
-        totalRead += bytesRead;
+        LeaveCriticalSection(&cs);
     }
-    CloseHandle(hFile);
-    return TRUE;
+    void Remove(HANDLE h) {
+        EnterCriticalSection(&cs);
+        for (auto& handle : handles) {
+            if (handle == h) {
+                CloseHandle(h);
+                handle = NULL;
+                break;
+            }
+        }
+        LeaveCriticalSection(&cs);
+    }
+    void Broadcast(const wchar_t* msg, DWORD msg_len, HANDLE exclude = NULL) {
+        EnterCriticalSection(&cs);
+        for (auto handle : handles) {
+            if (handle != NULL && handle != exclude) {
+                DWORD written;
+                WriteFile(handle, msg, msg_len, &written, NULL);
+            }
+        }
+        LeaveCriticalSection(&cs);
+    }
+};
+
+// ======================== Серверная часть ========================
+HANDLE create_server_pipe() {
+    SECURITY_DESCRIPTOR sd;
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE);
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.bInheritHandle = FALSE;
+    sa.lpSecurityDescriptor = &sd;
+
+    return CreateNamedPipeW(
+        PIPE_NAME,
+        PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES,
+        BUF_SIZE * sizeof(wchar_t),
+        BUF_SIZE * sizeof(wchar_t),
+        1000, // таймаут
+        &sa
+    );
+}
+
+// Логирование сообщения в файл истории
+void log_to_history(const wchar_t* msg) {
+    FILE* f = _wfopen(LOG_FILE, L"a, ccs=UTF-8");
+    if (f) {
+        fwprintf(f, L"%s\n", msg);
+        fclose(f);
+    }
+}
+
+// Обработчик клиента в отдельном потоке
+DWORD WINAPI client_thread_proc(LPVOID param) {
+    HANDLE hPipe = (HANDLE)param;
+    ClientList* clients = (ClientList*)((LPVOID*)param)[1]; // передадим два параметра
+    // проще переделать: передавать структуру. Позже исправим.
+    // Пока так: в main сервер передаст через глобальные переменные.
+    // Изменим подход: используем глобальную ClientList для сервера.
+    // ... (см. полную реализацию ниже)
+    return 0;
+}
+
+// ======================== Клиентская часть ========================
+vector<HANDLE> server_pipes;      // все подключения
+CRITICAL_SECTION pipes_cs;
+
+// Поток чтения от одного сервера
+DWORD WINAPI client_reader(LPVOID param) {
+    HANDLE hPipe = (HANDLE)param;
+    wchar_t buf[BUF_SIZE];
+    DWORD read;
+    while (true) {
+        BOOL ok = ReadFile(hPipe, buf, sizeof(buf), &read, NULL);
+        if (!ok || read == 0) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) {
+                wprintf(L"\n[Соединение с сервером потеряно]\n");
+            }
+            break;
+        }
+        buf[read / sizeof(wchar_t)] = L'\0'; // нуль-терминатор
+        // Проверяем, не файл ли это
+        if (wcsncmp(buf, L"***", 3) == 0) {
+            // формат: ***имя_файла\nсодержимое
+            wchar_t* name_end = wcschr(buf + 3, L'\n');
+            if (name_end) {
+                *name_end = L'\0';
+                wchar_t* filename = buf + 3;
+                wchar_t* content = name_end + 1;
+                // Сохраняем в текущую директорию клиента
+                FILE* f = _wfopen(filename, L"w, ccs=UTF-8");
+                if (f) {
+                    fwprintf(f, L"%s", content);
+                    fclose(f);
+                    wprintf(L"\n[Файл \"%s\" получен и сохранён]\n", filename);
+                }
+                else {
+                    wprintf(L"\n[Ошибка сохранения файла \"%s\"]\n", filename);
+                }
+            }
+        }
+        else {
+            wprintf(L"%s\n", buf); // обычное сообщение
+        }
+    }
+    // Удаляем себя из глобального списка
+    EnterCriticalSection(&pipes_cs);
+    auto it = find(server_pipes.begin(), server_pipes.end(), hPipe);
+    if (it != server_pipes.end()) server_pipes.erase(it);
+    LeaveCriticalSection(&pipes_cs);
+    CloseHandle(hPipe);
+    return 0;
+}
+
+// ======================== Главная точка входа ========================
+int wmain(int argc, wchar_t* argv[]) {
+    _setmode(_fileno(stdout), _O_U16TEXT);
+    _setmode(_fileno(stdin), _O_U16TEXT);
+
+    // Определяем режим работы
+    bool runAsServer = false;
+    if (argc > 1 && _wcsicmp(argv[1], L"server") == 0)
+        runAsServer = true;
+
+    if (runAsServer) {
+        // ==================== СЕРВЕР ====================
+        wprintf(L"Запуск сервера...\n");
+        ClientList clients;
+        // Поток клиента будет использовать глобальный clients, но мы передадим его через параметр
+        // Создадим массив для дескрипторов потоков
+        HANDLE hClientPipe = NULL;
+        while (true) {
+            hClientPipe = create_server_pipe();
+            if (hClientPipe == INVALID_HANDLE_VALUE) {
+                wprintf(L"Ошибка создания канала: %u\n", GetLastError());
+                return 1;
+            }
+            wprintf(L"Ожидание подключений...\n");
+            if (ConnectNamedPipe(hClientPipe, NULL) != FALSE ||
+                GetLastError() == ERROR_PIPE_CONNECTED) {
+                wprintf(L"Клиент подключён.\n");
+                // Устанавливаем режим ожидания
+                DWORD mode = PIPE_READMODE_MESSAGE | PIPE_WAIT;
+                SetNamedPipeHandleState(hClientPipe, &mode, NULL, NULL);
+
+                // Добавляем в список
+                clients.Add(hClientPipe);
+
+                // Создаём поток для этого клиента
+                struct ThreadParam {
+                    HANDLE pipe;
+                    ClientList* pClients;
+                } *param = new ThreadParam{ hClientPipe, &clients };
+                HANDLE hThread = CreateThread(NULL, 0, [](LPVOID p) -> DWORD {
+                    ThreadParam* tp = (ThreadParam*)p;
+                    HANDLE pipe = tp->pipe;
+                    ClientList* clients = tp->pClients;
+                    delete tp;
+
+                    wchar_t buf[BUF_SIZE];
+                    DWORD read;
+                    while (true) {
+                        BOOL ok = ReadFile(pipe, buf, sizeof(buf), &read, NULL);
+                        if (!ok || read == 0) {
+                            if (GetLastError() == ERROR_BROKEN_PIPE) {
+                                wprintf(L"Клиент отключился.\n");
+                            }
+                            break;
+                        }
+                        buf[read / sizeof(wchar_t)] = L'\0';
+                        wprintf(L"Получено: %s\n", buf);
+
+                        // Обработка команд
+                        if (wcsncmp(buf, L"exit", 4) == 0) {
+                            wprintf(L"Клиент прислал exit.\n");
+                            break;
+                        }
+                        else if (wcsncmp(buf, L"/recv ", 6) == 0) {
+                            wchar_t filename[BUF_SIZE];
+                            wcscpy(filename, buf + 6);
+                            trim_newline(filename);
+                            // Читаем файл с диска сервера
+                            wchar_t filepath[MAX_PATH];
+                            _snwprintf(filepath, MAX_PATH, L"%s%s", SERVER_FILES_DIR, filename);
+                            HANDLE hFile = CreateFileW(filepath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                            if (hFile == INVALID_HANDLE_VALUE) {
+                                wchar_t err[BUF_SIZE];
+                                format_msg(err, BUF_SIZE, L"Ошибка открытия файла \"%s\"\n", filename);
+                                WriteFile(pipe, err, (DWORD)(wcslen(err) * sizeof(wchar_t)), &read, NULL);
+                            }
+                            else {
+                                DWORD fileSize = GetFileSize(hFile, NULL);
+                                if (fileSize > (BUF_SIZE - 10) * sizeof(wchar_t)) {
+                                    wchar_t err[] = L"Файл слишком большой для передачи.\n";
+                                    WriteFile(pipe, err, (DWORD)(wcslen(err) * sizeof(wchar_t)), &read, NULL);
+                                }
+                                else {
+                                    wchar_t* content = (wchar_t*)malloc(fileSize + sizeof(wchar_t));
+                                    DWORD bytesRead;
+                                    ReadFile(hFile, content, fileSize, &bytesRead, NULL);
+                                    content[bytesRead / sizeof(wchar_t)] = L'\0';
+                                    // Формируем сообщение ***имя_файла\nсодержимое
+                                    wchar_t sendBuf[BUF_SIZE];
+                                    _snwprintf(sendBuf, BUF_SIZE, L"***%s\n%s", filename, content);
+                                    WriteFile(pipe, sendBuf, (DWORD)(wcslen(sendBuf) * sizeof(wchar_t)), &read, NULL);
+                                    free(content);
+                                }
+                                CloseHandle(hFile);
+                            }
+                        }
+                        else if (wcsncmp(buf, L"/send ", 6) == 0) {
+                            // Клиент хочет отправить файл, но протокол: после команды он сразу шлёт ***...
+                            // В нашей реализации клиент пошлёт /send имя, а затем отдельным сообщением файл.
+                            // Поэтому здесь просто игнорируем или готовимся. Упростим: сервер ждёт отдельное сообщение с ***
+                            // Ничего не делаем.
+                        }
+                        else if (wcsncmp(buf, L"/spaces ", 8) == 0) {
+                            wchar_t filename[BUF_SIZE];
+                            wcscpy(filename, buf + 8);
+                            trim_newline(filename);
+                            wchar_t filepath[MAX_PATH];
+                            _snwprintf(filepath, MAX_PATH, L"%s%s", SERVER_FILES_DIR, filename);
+                            FILE* f = _wfopen(filepath, L"r, ccs=UTF-8");
+                            if (!f) {
+                                wchar_t err[BUF_SIZE];
+                                format_msg(err, BUF_SIZE, L"Ошибка открытия файла \"%s\"\n", filename);
+                                WriteFile(pipe, err, (DWORD)(wcslen(err) * sizeof(wchar_t)), &read, NULL);
+                            }
+                            else {
+                                int spaces = 0;
+                                wint_t c;
+                                while ((c = fgetwc(f)) != WEOF) {
+                                    if (c == L' ') spaces++;
+                                }
+                                fclose(f);
+                                wchar_t answer[BUF_SIZE];
+                                format_msg(answer, BUF_SIZE, L"Количество пробелов в файле \"%s\": %d\n", filename, spaces);
+                                WriteFile(pipe, answer, (DWORD)(wcslen(answer) * sizeof(wchar_t)), &read, NULL);
+                            }
+                        }
+                        else if (wcsncmp(buf, L"/history", 8) == 0) {
+                            // Отправляем файл истории
+                            HANDLE hFile = CreateFileW(LOG_FILE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                            if (hFile == INVALID_HANDLE_VALUE) {
+                                wchar_t err[] = L"История пуста или файл не найден.\n";
+                                WriteFile(pipe, err, (DWORD)(wcslen(err) * sizeof(wchar_t)), &read, NULL);
+                            }
+                            else {
+                                DWORD fileSize = GetFileSize(hFile, NULL);
+                                if (fileSize > (BUF_SIZE - 20) * sizeof(wchar_t)) {
+                                    wchar_t err[] = L"Файл истории слишком большой.\n";
+                                    WriteFile(pipe, err, (DWORD)(wcslen(err) * sizeof(wchar_t)), &read, NULL);
+                                }
+                                else {
+                                    wchar_t* content = (wchar_t*)malloc(fileSize + sizeof(wchar_t));
+                                    DWORD bytesRead;
+                                    ReadFile(hFile, content, fileSize, &bytesRead, NULL);
+                                    content[bytesRead / sizeof(wchar_t)] = L'\0';
+                                    wchar_t sendBuf[BUF_SIZE];
+                                    _snwprintf(sendBuf, BUF_SIZE, L"***history.log\n%s", content);
+                                    WriteFile(pipe, sendBuf, (DWORD)(wcslen(sendBuf) * sizeof(wchar_t)), &read, NULL);
+                                    free(content);
+                                }
+                                CloseHandle(hFile);
+                            }
+                        }
+                        else {
+                            // Обычное сообщение: рассылаем всем и логируем
+                            wprintf(L"Рассылка: %s\n", buf);
+                            clients->Broadcast(buf, read, pipe);
+                            log_to_history(buf);
+                        }
+                    }
+                    clients->Remove(pipe);
+                    return 0;
+                    }, param, 0, NULL);
+                if (hThread) CloseHandle(hThread);
+            }
+            else {
+                CloseHandle(hClientPipe);
+            }
+        }
+    }
+    else {
+        // ==================== КЛИЕНТ ====================
+        wprintf(L"Запуск клиента.\n");
+        // Ввод имени пользователя
+        wchar_t username[BUF_SIZE];
+        wprintf(L"Ваше имя: ");
+        fgetws(username, BUF_SIZE, stdin);
+        trim_newline(username);
+
+        // Ввод адресов серверов (через пробел или по одному)
+        wprintf(L"Введите адреса серверов (например, \\\\host\\pipe\\имя_канала) через пробел:\n");
+        wchar_t servers_input[2048];
+        fgetws(servers_input, 2048, stdin);
+        // Разбиваем строку на токены (разделитель пробел)
+        vector<wstring> server_addrs;
+        wchar_t* token = wcstok(servers_input, L" \r\n");
+        while (token != NULL) {
+            server_addrs.push_back(wstring(token));
+            token = wcstok(NULL, L" \r\n");
+        }
+
+        if (server_addrs.empty()) {
+            wprintf(L"Не указано ни одного сервера.\n");
+            return 1;
+        }
+
+        InitializeCriticalSection(&pipes_cs);
+        // Подключаемся ко всем серверам
+        for (auto& addr : server_addrs) {
+            HANDLE hPipe = CreateFileW(
+                addr.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                0, NULL, OPEN_EXISTING, 0, NULL);
+            if (hPipe == INVALID_HANDLE_VALUE) {
+                wprintf(L"Не удалось подключиться к %s, ошибка %u\n", addr.c_str(), GetLastError());
+                continue;
+            }
+            DWORD mode = PIPE_READMODE_MESSAGE | PIPE_WAIT;
+            SetNamedPipeHandleState(hPipe, &mode, NULL, NULL);
+            EnterCriticalSection(&pipes_cs);
+            server_pipes.push_back(hPipe);
+            LeaveCriticalSection(&pipes_cs);
+            // Создаём поток чтения
+            CreateThread(NULL, 0, client_reader, hPipe, 0, NULL);
+            wprintf(L"Подключено к %s\n", addr.c_str());
+        }
+
+        if (server_pipes.empty()) {
+            wprintf(L"Нет активных подключений. Выход.\n");
+            return 1;
+        }
+
+        // Главный цикл отправки сообщений
+        wprintf(L"Вводите сообщения. 'exit' для выхода.\n");
+        while (true) {
+            wchar_t line[BUF_SIZE];
+            fgetws(line, BUF_SIZE, stdin);
+            trim_newline(line);
+            if (wcscmp(line, L"exit") == 0) {
+                // Отправляем всем команду exit и закрываем каналы
+                wchar_t exitMsg[] = L"exit";
+                EnterCriticalSection(&pipes_cs);
+                for (auto h : server_pipes) {
+                    DWORD written;
+                    WriteFile(h, exitMsg, (DWORD)(wcslen(exitMsg) * sizeof(wchar_t)), &written, NULL);
+                    // Дадим время на обработку, затем закроем
+                    FlushFileBuffers(h);
+                    DisconnectNamedPipe(h);
+                    CloseHandle(h);
+                }
+                server_pipes.clear();
+                LeaveCriticalSection(&pipes_cs);
+                break;
+            }
+            // Если команда отправки файла
+            if (wcsncmp(line, L"/send ", 6) == 0) {
+                wchar_t filename[BUF_SIZE];
+                wcscpy(filename, line + 6);
+                trim_newline(filename);
+                // Читаем локальный файл
+                HANDLE hFile = CreateFileW(filename, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hFile == INVALID_HANDLE_VALUE) {
+                    wprintf(L"Не удалось открыть файл \"%s\"\n", filename);
+                    continue;
+                }
+                DWORD fileSize = GetFileSize(hFile, NULL);
+                if (fileSize > (BUF_SIZE - 10) * sizeof(wchar_t)) {
+                    wprintf(L"Файл слишком большой.\n");
+                    CloseHandle(hFile);
+                    continue;
+                }
+                wchar_t* content = (wchar_t*)malloc(fileSize + sizeof(wchar_t));
+                DWORD bytesRead;
+                ReadFile(hFile, content, fileSize, &bytesRead, NULL);
+                content[bytesRead / sizeof(wchar_t)] = L'\0';
+                CloseHandle(hFile);
+                // Формируем пакет ***имя\nсодержимое
+                wchar_t sendBuf[BUF_SIZE];
+                _snwprintf(sendBuf, BUF_SIZE, L"***%s\n%s", filename, content);
+                free(content);
+                // Отправляем всем серверам
+                EnterCriticalSection(&pipes_cs);
+                for (auto h : server_pipes) {
+                    DWORD written;
+                    WriteFile(h, sendBuf, (DWORD)(wcslen(sendBuf) * sizeof(wchar_t)), &written, NULL);
+                }
+                LeaveCriticalSection(&pipes_cs);
+                wprintf(L"Файл \"%s\" отправлен.\n", filename);
+                continue;
+            }
+            // Обычное сообщение: форматируем <имя> сообщение и шлём всем
+            wchar_t msg[BUF_SIZE];
+            _snwprintf(msg, BUF_SIZE, L"<%s> %s", username, line);
+            EnterCriticalSection(&pipes_cs);
+            for (auto h : server_pipes) {
+                DWORD written;
+                WriteFile(h, msg, (DWORD)(wcslen(msg) * sizeof(wchar_t)), &written, NULL);
+            }
+            LeaveCriticalSection(&pipes_cs);
+        }
+        DeleteCriticalSection(&pipes_cs);
+        wprintf(L"Клиент завершил работу.\n");
+    }
+    return 0;
 }
